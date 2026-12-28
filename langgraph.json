@@ -1,0 +1,7 @@
+{
+  "dependencies": ["./Agent"],
+  "graphs": {
+    "trading_agent": "./Agent/agent_assembler.py:graph"
+  },
+  "env": ".env"
+}

@@ -1,0 +1,27 @@
+# Environment variables and API keys
+.env
+*.env
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Python bytecode & cache
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Data & CSV files (optional local trade data)
+Agent/*.csv
+Agent/data/*.csv
+
+# OS metadata & local dumps/logs
+.DS_Store
+Thumbs.db
+*.sql
+*.log
+.langgraph_api/
+
+# Separate cloned third-party repo
+lumen/

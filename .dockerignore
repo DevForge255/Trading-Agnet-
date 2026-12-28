@@ -1,0 +1,14 @@
+# Exclude local virtual environments, secrets, tests, and cache files from Docker image
+.venv/
+.env
+.git/
+.gitignore
+__pycache__/
+**/__pycache__/
+*.pyc
+*.pyo
+test/
+lumen/
+.DS_Store
+*.sql
+*.log
