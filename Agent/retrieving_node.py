@@ -59,9 +59,17 @@ def retrieve_stock_data_node(state: Dict[str, Any]) -> Dict[str, Any]:
         today_candles = completed_df_15m[completed_df_15m.index.date == today_date]
         day_open = float(today_candles.iloc[0]["Open"]) if not today_candles.empty else float(latest_row["Open"])
 
-        # Extract recent completed 15m volume & close sequences for calculation node (ZERO extra network call)
+        # Extract recent completed 15m volume, close & OHLC sequences for calculation node (ZERO extra network call)
         recent_volumes = [int(v) for v in completed_df_15m["Volume"].tail(30).tolist()]
         recent_closes = [round(float(c), 2) for c in completed_df_15m["Close"].tail(100).tolist()]
+        recent_candles_15m = [
+            {
+                "high": round(float(row["High"]), 2),
+                "low": round(float(row["Low"]), 2),
+                "close": round(float(row["Close"]), 2),
+            }
+            for _, row in completed_df_15m.tail(30).iterrows()
+        ]
 
         # Extract ONLY today's completed 15m candles (since 9:15 AM IST) for cumulative intraday VWAP
         today_candles_15m = [
@@ -101,6 +109,7 @@ def retrieve_stock_data_node(state: Dict[str, Any]) -> Dict[str, Any]:
                 "volume": int(latest_row["Volume"]),
             },
             "today_candles_15m": today_candles_15m,
+            "recent_candles_15m": recent_candles_15m,
             "recent_volumes_15m": recent_volumes,
             "recent_closes_15m": recent_closes,
             "nifty_closes_15m": nifty_closes_15m,

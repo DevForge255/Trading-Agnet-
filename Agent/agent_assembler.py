@@ -28,6 +28,8 @@ from yearly_macro_node import yearly_macro_node
 from eod_tactical_node import eod_decision_node
 from intraday_execution_node import intraday_decision_node
 from eval_node import eval_node
+from skill_cache import init_skill_cache
+from skill_router_node import skill_router_node
 
 # LangGraph Long-Term PostgreSQL Memory Imports
 import os
@@ -66,6 +68,9 @@ class AgentState(TypedDict, total=False):
     year_analysis: List[Dict[str, Any]] # Tier 1 Macro Structural Analysis History
     eod_analysis: List[Dict[str, Any]]  # Tier 2 EOD Tactical Analysis History
     intraday_decision: List[Dict[str, Any]] # Tier 3 Execution Decisions (BUY/SELL/WAIT/HOLD)
+    selected_skill: str                 # Routed intraday skill key from skill_router_node
+    skill_router_why: str               # Concise reason why skill_router_node picked this skill
+    skill_router_fallback: bool         # True if skill_router_node fell back to base skill
     weekly_eval: List[Dict[str, Any]]   # Weekly Evaluation Audit Records
 
 
@@ -95,10 +100,10 @@ def route_after_calculation(state: AgentState) -> str:
     """
     ticker = state.get("ticker", "UNKNOWN")
 
-    # Branch 1: Live Market Hours
+    # Branch 1: Live Market Hours -> Route through Skill Router first, then Intraday Decision
     if state.get("trade_active"):
-        print(f"\n[Smart Router] trade_active=True detected -> Routing to Tier 3 Intraday Decision Node.")
-        return "intraday_decision"
+        print(f"\n[Smart Router] trade_active=True detected -> Routing to Skill Router -> Tier 3 Intraday Decision Node.")
+        return "skill_router"
 
     # Branch 2: EOD / Market Closed Mode (Yearly Macro bypassed to conserve tokens)
     print(f"\n[Smart Router] Market closed (trade_active=False).")
@@ -125,6 +130,7 @@ def build_trading_agent_graph(checkpointer=None):
     builder.add_node("eval_node", eval_node)
     builder.add_node("retrieve_stock_data", retrieve_stock_data_node)
     builder.add_node("calculate_indicators", calculate_indicators_node)
+    builder.add_node("skill_router", skill_router_node)
     builder.add_node("eod_decision", eod_decision_node)
     builder.add_node("intraday_decision", intraday_decision_node)
 
@@ -143,15 +149,18 @@ def build_trading_agent_graph(checkpointer=None):
     # Normal market workflow
     builder.add_edge("retrieve_stock_data", "calculate_indicators")
 
-    # Smart Cadence Conditional Router (Direct to Intraday or EOD)
+    # Smart Cadence Conditional Router (Intraday via Skill Router, or EOD)
     builder.add_conditional_edges(
         "calculate_indicators",
         route_after_calculation,
         {
-            "intraday_decision": "intraday_decision",
+            "skill_router": "skill_router",
             "eod_decision": "eod_decision",
         },
     )
+
+    # Skill Router feeds selected skill + why_cause directly into Intraday Decision Node
+    builder.add_edge("skill_router", "intraday_decision")
 
     # Terminal transitions
     builder.add_edge("eod_decision", END)
@@ -244,6 +253,10 @@ def execute_agent_cycle(app, state: AgentState, config: Any = None) -> AgentStat
             decision = record.get("decision", record)
             params = decision.get("execution_parameters", {})
             print(f"Stock: {record.get('stock_name')} | Timestamp: {record.get('timestamp')}")
+            if record.get("selected_skill"):
+                print(f">> SELECTED SKILL: {record.get('selected_skill')}")
+            if record.get("skill_router_why"):
+                print(f">> ROUTER WHY: {record.get('skill_router_why')}")
             print(f">> TRADE ID: {record.get('trade_id')}")
             print(f">> TRADE COMPLETE: {record.get('trade_complete')}")
             if record.get("trade_details"):
@@ -422,6 +435,12 @@ if __name__ == "__main__":
             tz_ist = timezone(timedelta(hours=5, minutes=30))
             now_ist_str = datetime.now(tz_ist).strftime("%Y-%m-%d %H:%M:%S IST")
             print(f"[CLI Parser] Auto-check ({now_ist_str}): Active Trading Zone = {trade_active_mode} | Tickers: [{tickers_label}]")
+
+    # 0. Initialize Redis Skill Cache (preloads all skills/*.md as KV pairs before any cycle runs)
+    try:
+        init_skill_cache()
+    except Exception as cache_err:
+        print(f"[Skill Cache Warning] Skill cache initialization skipped: {cache_err}")
 
     # 1. Compile LangGraph workflow with shared thread-safe PostgreSQL ConnectionPool checkpointer
     checkpointer = None

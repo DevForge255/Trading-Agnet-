@@ -6,8 +6,11 @@ from dotenv import load_dotenv
 from pydantic import BaseModel, Field
 
 from llm_utils import get_openai_client, load_skill_prompt
+from skill_cache import get_skill_from_cache
 
 load_dotenv()
+
+BASE_INTRADAY_SKILL = "skill_3_execution_decision_engine.md"
 
 # Position Scaling Guardrails (Prevents over-leveraging during open-trade scale-ins)
 MAX_POSITION_CAPITAL = 50000.0  # Max ₹50,000 total invested capital per open trade
@@ -59,18 +62,56 @@ class IntradayDecisionOutput(BaseModel):
 # 2. LLM Handler for Intraday Execution Analysis
 # =====================================================================
 
+def build_fused_intraday_system_prompt(
+    selected_skill: Optional[str] = None,
+    skill_router_why: Optional[str] = None,
+) -> str:
+    """
+    Fetches the router-selected skill content from Redis cache (`get_skill_from_cache`)
+    and fuses it with the base intraday execution prompt.
+    Falls back cleanly to BASE_INTRADAY_SKILL if the selected skill cannot be loaded.
+    """
+    chosen_skill = (selected_skill or BASE_INTRADAY_SKILL).strip()
+    base_content = get_skill_from_cache(BASE_INTRADAY_SKILL)
+
+    if chosen_skill == BASE_INTRADAY_SKILL:
+        return base_content
+
+    try:
+        routed_content = get_skill_from_cache(chosen_skill)
+    except Exception as err:
+        print(f"[Intraday Prompt Fusion Warning] Could not load '{chosen_skill}' from cache ({err}); using base skill.")
+        return base_content
+
+    why_block = f"\n**Router Context (Why this skill was selected):** {skill_router_why}\n" if skill_router_why else ""
+    return (
+        f"{base_content}\n\n"
+        f"---\n\n"
+        f"# ACTIVE ROUTED REGIME SKILL (`{chosen_skill}`)\n"
+        f"{why_block}\n"
+        f"{routed_content}\n\n"
+        f"CONTEXTUAL LENS: Use the Active Routed Regime Skill above as a guiding reference perspective "
+        f"alongside your own analytical judgment (not as a rigid binary checklist)."
+    )
+
+
 def analyze_intraday_execution_with_llm(
     intraday_data: Dict[str, Any],
     yesterday_eod_plan: str,
     active_position_context: Optional[Dict[str, Any]] = None,
     weekly_reflexion_context: Optional[Dict[str, Any]] = None,
+    selected_skill: Optional[str] = None,
+    skill_router_why: Optional[str] = None,
 ) -> IntradayDecisionOutput:
     """
-    Executes Skill 3 (Execution Decision Engine - Tier 3) via LLM.
-    Evaluates real 15m candle snapshot strictly against Gate 1, Gate 2, Gate 3,
+    Executes Tier 3 Intraday Execution Decision Engine via LLM.
+    Fetches the router-selected skill from Redis cache, fuses it into the system prompt,
     and applies self-learning Reflexion guardrails from Saturday Eval Node.
     """
-    system_prompt = load_skill_prompt("skill_3_execution_decision_engine.md")
+    system_prompt = build_fused_intraday_system_prompt(
+        selected_skill=selected_skill,
+        skill_router_why=skill_router_why,
+    )
     client = get_openai_client()
 
     ticker = intraday_data.get("stock", intraday_data.get("ticker", "UNKNOWN"))
@@ -157,14 +198,26 @@ def intraday_decision_node(state: Dict[str, Any]) -> Dict[str, Any]:
     prev_trade_id = last_trade_record.get("trade_id")
     prev_trade_details = last_trade_record.get("trade_details", {})
 
-    # Extract yesterday's EOD tactical plan condition
+    # Extract yesterday's EOD tactical plan ONLY if recent (within last 4 days) to ignore stale plans
     eod_list = state.get("eod_analysis", [])
-    yesterday_eod_plan = "No EOD plan available. Rely strictly on real-time 15m Price, 20 EMA, RVOL and ATR gates."
+    yesterday_eod_plan = "No recent EOD plan available. Rely on real-time 15m Price, 20 EMA, VWAP, Nifty 50, RVOL, and 15m ATR."
     if eod_list:
         matching_eod = [r for r in eod_list if r.get("stock_name") == ticker]
         if matching_eod:
-            plan = matching_eod[-1].get("analysis", {}).get("tomorrow_plan", {})
-            yesterday_eod_plan = f"Posture: {plan.get('posture')}, Trigger: {plan.get('trigger_threshold')}, Rule: {plan.get('trigger_condition')}"
+            latest_eod_an = matching_eod[-1].get("analysis", {})
+            eod_ts_str = str(latest_eod_an.get("eod_timestamp", ""))[:10]
+            curr_ts_str = str(intraday_data.get("timestamp", ""))[:10]
+            is_recent = True
+            if eod_ts_str and curr_ts_str:
+                try:
+                    from datetime import datetime
+                    age_days = (datetime.strptime(curr_ts_str, "%Y-%m-%d") - datetime.strptime(eod_ts_str, "%Y-%m-%d")).days
+                    is_recent = age_days <= 4
+                except Exception:
+                    is_recent = True
+            if is_recent:
+                plan = latest_eod_an.get("tomorrow_plan", {})
+                yesterday_eod_plan = f"Posture: {plan.get('posture')}, Trigger: {plan.get('trigger_threshold')}, Rule: {plan.get('trigger_condition')}"
 
     print(f"\n[Intraday Decision Node] Evaluating 15m candle for {ticker} against Skill 3 Hard Gates...")
 
@@ -201,12 +254,19 @@ def intraday_decision_node(state: Dict[str, Any]) -> Dict[str, Any]:
     else:
         print(f"[Intraday Decision Node] Position Status: Flat (trade_complete=True). Evaluating for BUY entry or WAIT.")
 
-    # 4. Invoke LLM for execution decision (with Reflexion Guardrails)
+    # 4. Read router-selected skill from state (default to base skill if router was bypassed)
+    selected_skill = state.get("selected_skill") or BASE_INTRADAY_SKILL
+    skill_router_why = state.get("skill_router_why", "")
+    print(f"[Intraday Decision Node] Fusing Redis-cached skill: '{selected_skill}'")
+
+    # 5. Invoke LLM for execution decision (with fused skill + Reflexion Guardrails)
     decision_obj = analyze_intraday_execution_with_llm(
         intraday_data,
         yesterday_eod_plan,
         active_position_context=active_position_context,
         weekly_reflexion_context=weekly_reflexion_context,
+        selected_skill=selected_skill,
+        skill_router_why=skill_router_why,
     )
     if hasattr(decision_obj, "model_dump"):
         decision_dict = decision_obj.model_dump()
@@ -397,10 +457,12 @@ def intraday_decision_node(state: Dict[str, Any]) -> Dict[str, Any]:
             trade_complete = True
             trade_details = {}
 
-    # 5. Append enriched structured record to state
+    # 6. Append enriched structured record to state (including selected_skill for eval tracking)
     structured_record = {
         "stock_name": ticker,
         "timestamp": timestamp,
+        "selected_skill": selected_skill,
+        "skill_router_why": skill_router_why,
         "trade_id": current_trade_id,
         "trade_complete": trade_complete,
         "trade_details": trade_details,

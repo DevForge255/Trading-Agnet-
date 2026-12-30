@@ -8,15 +8,11 @@ load_dotenv()
 
 def load_skill_prompt(skill_filename: str) -> str:
     """
-    Loads markdown skill instructions directly from the skills/ directory.
+    Loads markdown skill instructions from the Redis Skill Cache (falls back to
+    in-memory / filesystem on cache miss).
     """
-    workspace_root = Path(__file__).resolve().parent.parent
-    skill_path = workspace_root / "skills" / skill_filename
-
-    if not skill_path.exists():
-        raise FileNotFoundError(f"Skill file not found at: {skill_path}")
-
-    return skill_path.read_text(encoding="utf-8")
+    from skill_cache import get_skill_from_cache
+    return get_skill_from_cache(skill_filename)
 
 
 def get_openai_client():

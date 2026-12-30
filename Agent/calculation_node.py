@@ -30,6 +30,26 @@ def compute_session_vwap(today_candles: List[Dict[str, Any]], fallback_price: fl
     return round(cum_tp_vol / cum_vol, 2)
 
 
+def compute_intraday_atr_14(candles_15m: List[Dict[str, Any]], fallback_price: float) -> float:
+    """
+    Computes 15-minute ATR(14) in-memory from recent completed 15m candles
+    so intraday stop-loss (2x ATR) and target (4x ATR) match the 15m timeframe.
+    """
+    if not candles_15m or len(candles_15m) < 2:
+        return round(max(0.5, float(fallback_price) * 0.004), 2)
+
+    df = pd.DataFrame(candles_15m)
+    high_low = df["high"] - df["low"]
+    high_prev_close = (df["high"] - df["close"].shift(1)).abs()
+    low_prev_close = (df["low"] - df["close"].shift(1)).abs()
+    true_range = pd.concat([high_low, high_prev_close, low_prev_close], axis=1).max(axis=1)
+    window = min(14, len(true_range))
+    atr_val = float(true_range.rolling(window=window).mean().iloc[-1])
+    if pd.isna(atr_val) or atr_val <= 0:
+        return round(max(0.5, float(fallback_price) * 0.004), 2)
+    return round(atr_val, 2)
+
+
 def compute_nifty_benchmark(closes: List[float], timeframe: str = "15m") -> Dict[str, Any]:
     """
     Computes Market Benchmark (Nifty 50 ^NSEI) trend using 20 EMA slope & price relationship.
@@ -130,27 +150,11 @@ def calculate_indicators_node(state: Dict[str, Any]) -> Dict[str, Any]:
         if not intraday_data:
             raise ValueError("AgentState does not have 'intraday_stock_data'! Run retrieval node first.")
 
-        stock_data = state.get("stock_data", {})
-        indicators = stock_data.get("indicators", {})
-        daily_atr_14 = indicators.get("atr_14")
-
-        # In-memory fallback if daily ATR(14) was not yet in state (e.g. cold start directly in live mode)
         live_price = float(intraday_data.get("live_price", 0.0))
-        if daily_atr_14 is None:
-            try:
-                print(f"[Calculation Node] Computing daily ATR(14) baseline in-memory for '{ticker_symbol}'...")
-                t = yf.Ticker(ticker_symbol)
-                d_df = t.history(period="1y", interval="1d")
-                if not d_df.empty:
-                    d_df = apply_calculations(d_df)
-                    last_row = d_df.iloc[-1]
-                    daily_atr_14 = round(float(last_row["atr_14"]), 2) if pd.notna(last_row.get("atr_14")) else round(live_price * 0.015, 2)
-            except Exception as e:
-                print(f"[Calculation Node Warning] Could not fetch daily ATR baseline in-memory: {e}")
-                daily_atr_14 = round(live_price * 0.015, 2)
 
-        if daily_atr_14 is None:
-            daily_atr_14 = round(live_price * 0.015, 2)
+        # Compute true 15-minute ATR(14) in-memory from completed 15m candles (matches 15m timeframe!)
+        recent_candles_15m = intraday_data.get("recent_candles_15m", [])
+        atr_14_15m = compute_intraday_atr_14(recent_candles_15m, fallback_price=live_price)
 
         # Calculate 15m 20 EMA in-memory from cached recent_closes_15m (ZERO redundant network call)
         recent_closes = intraday_data.get("recent_closes_15m", [])
@@ -191,7 +195,7 @@ def calculate_indicators_node(state: Dict[str, Any]) -> Dict[str, Any]:
             "is_above_vwap": is_above_vwap,
             "market_benchmark": market_benchmark,
             "projected_rvol": rvol_15m,
-            "atr_14": daily_atr_14,
+            "atr_14": atr_14_15m,
             "is_green_candle": is_green,
             "trigger_event": (
                 f"Price ₹{live_price} vs 15m 20 EMA ₹{ema_20_15m} | VWAP ₹{session_vwap} "
@@ -201,7 +205,7 @@ def calculate_indicators_node(state: Dict[str, Any]) -> Dict[str, Any]:
 
         print(
             f"[Calculation Node] Intraday metrics: 15m 20 EMA ₹{ema_20_15m} | VWAP ₹{session_vwap} | "
-            f"15m RVOL {rvol_15m}x | ATR(14) ₹{daily_atr_14} | Nifty 50: {market_benchmark['nifty_status']}"
+            f"15m RVOL {rvol_15m}x | 15m ATR(14) ₹{atr_14_15m} | Nifty 50: {market_benchmark['nifty_status']}"
         )
         return {"intraday_stock_data": intraday_data}
 
